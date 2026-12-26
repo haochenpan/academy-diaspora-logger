@@ -13,8 +13,8 @@ Quickstart (Globus Compute / remote execution)::
 
     from diaspora_logger import DiasporaLogConfig
     # Call prefetch() on the LOCAL machine before launching agents.
-    # It fetches AWS credentials using your local Globus auth so the
-    # remote worker never needs Globus tokens.
+    # It gets a Globus token for Diaspora using your local Globus auth so
+    # the remote worker never needs to sign in.
     log_cfg = DiasporaLogConfig.prefetch(kafka_topic)
 
     # Pass log_cfg to the Academy Manager as normal.
@@ -25,7 +25,6 @@ Quickstart (Globus Compute / remote execution)::
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 from collections.abc import Callable
 from typing import Any
@@ -73,14 +72,19 @@ class DiasporaHandler(logging.Handler):
         self.kafka_topic = kafka_topic
         self.send_timeout = send_timeout
 
-    def emit(self, record: logging.LogRecord) -> None:
-        # kafka-python logs its own connection lifecycle via `kafka.*` loggers.
+    def filter(self, record: logging.LogRecord) -> Any:
+        # kafka-python logs its own connection lifecycle via `kafka.*` loggers,
+        # and its network thread also signs in again, which globus-sdk logs.
         # If this handler is attached to the root logger, shipping those
-        # records back through the same producer recurses into send() calls
-        # that are themselves still establishing the connection -- a feedback
-        # loop, not a real message to ship.
-        if record.name.startswith("kafka"):
-            return
+        # records back through the same producer is a feedback loop, not a real
+        # message to ship. This is a filter because emit() runs under the
+        # handler's lock: the thread must not wait for that lock while send()
+        # waits for the thread.
+        if record.name.startswith("kafka") or "kafka-python-producer" in str(record.threadName):
+            return False
+        return super().filter(record)
+
+    def emit(self, record: logging.LogRecord) -> None:
         try:
             formatted = self.format(record) if self.formatter is not None else None
             event = {k: _json_safe(v) for k, v in record.__dict__.items()}
@@ -111,9 +115,10 @@ class DiasporaLogConfig(LogConfig):
 
         log_cfg = DiasporaLogConfig.prefetch(kafka_topic)
 
-    ``prefetch`` fetches AWS IAM credentials on the local machine using your
-    cached Globus auth, embeds them in the config, and the remote worker uses
-    them directly — no Globus auth needed on the worker side.
+    ``prefetch`` gets a Globus token on the local machine using your cached
+    Globus auth, embeds it in the config, and the remote worker signs in with
+    it — no Globus auth needed on the worker side. The token lasts up to 48
+    hours, and can do everything in Diaspora that you can.
 
     This package must be installed on the remote endpoint::
 
@@ -146,13 +151,13 @@ class DiasporaLogConfig(LogConfig):
         send_timeout: int = 30,
         max_block_ms: int = 10000,
     ) -> "DiasporaLogConfig":
-        """Fetch Kafka credentials now and embed them in the config.
+        """Fetch a Globus token now and embed it in the config.
 
         Call this on the **local machine** before launching agents on Globus
-        Compute.  It uses your locally cached Globus auth to retrieve AWS IAM
-        credentials from the Diaspora service.  Those credentials travel with
-        the pickled config to the remote worker, so ``init_logging()`` can
-        connect to Kafka without needing Globus tokens on the remote side.
+        Compute.  It uses your locally cached Globus auth to get a new token
+        for the Diaspora service.  The token travels with the pickled config
+        to the remote worker, so ``init_logging()`` can connect to Kafka
+        without a Globus sign-in on the remote side.
 
         Args:
             kafka_topic: Fully-qualified topic name (``namespace.topic``).
@@ -162,17 +167,19 @@ class DiasporaLogConfig(LogConfig):
             max_block_ms: Max milliseconds to block on producer send.
 
         Returns:
-            A ``DiasporaLogConfig`` with embedded AWS credentials ready to
-            be sent to a remote Globus Compute worker.
+            A ``DiasporaLogConfig`` with an embedded token ready to be sent
+            to a remote Globus Compute worker.
         """
         from diaspora_auth import ensure_topic, get_client
+        from diaspora_event_sdk import get_globus_app
 
         client = get_client()
-        keys = client.create_key()
+        # The app signs a person in, and the client signs a program in.
+        authorizer = client.authorizer or get_globus_app().get_authorizer(client.resource_server)
+        # Have it get a new token, since the cached one may end soon.
+        authorizer.handle_missing_authorization()
         credentials = {
-            "access_key": keys["access_key"],
-            "secret_key": keys["secret_key"],
-            "endpoint": keys["endpoint"],
+            "token": authorizer.get_authorization_header().removeprefix("Bearer "),
         }
         kafka_topic = ensure_topic(kafka_topic, client=client)
         return cls(
@@ -185,55 +192,26 @@ class DiasporaLogConfig(LogConfig):
         )
 
     def init_logging(self) -> Callable[[], None]:
-        ssl_cafile = get_ssl_cafile()
+        from diaspora_event_sdk import Client, KafkaProducer
 
         if self._credentials is not None:
-            # Remote path: use pre-fetched AWS IAM credentials so we never
-            # call Client().create_key() on the worker (requires Globus auth).
-            import os
+            # Remote path: use the pre-fetched token so we never sign in with
+            # Globus on the worker.
+            import globus_sdk
 
-            from diaspora_event_sdk.sdk.aws_iam_msk import generate_auth_token
-
-            try:
-                from kafka import KafkaProducer as _KafkaProducer
-                from kafka.sasl.oauth import AbstractTokenProvider
-            except ImportError as exc:
-                raise RuntimeError(
-                    "kafka-python is required. Install with: pip install 'kafka-python<3'",
-                ) from exc
-
-            os.environ["OCTOPUS_AWS_ACCESS_KEY_ID"] = self._credentials["access_key"]
-            os.environ["OCTOPUS_AWS_SECRET_ACCESS_KEY"] = self._credentials["secret_key"]
-            os.environ["OCTOPUS_BOOTSTRAP_SERVERS"] = self._credentials["endpoint"]
-
-            class _MSKTokenProvider(AbstractTokenProvider):
-                def token(self) -> str:
-                    token, _ = generate_auth_token("us-east-1")
-                    return token
-
-            producer_kwargs: dict[str, Any] = {
-                "bootstrap_servers": self._credentials["endpoint"],
-                "security_protocol": "SASL_SSL",
-                "sasl_mechanism": "OAUTHBEARER",
-                "api_version": (3, 8, 1),
-                "sasl_oauth_token_provider": _MSKTokenProvider(),
-                "value_serializer": lambda v: json.dumps(v).encode("utf-8"),
-                "max_block_ms": self.max_block_ms,
-            }
-            if ssl_cafile:
-                producer_kwargs["ssl_cafile"] = ssl_cafile
-            producer = _KafkaProducer(**producer_kwargs)
+            client = Client(authorizer=globus_sdk.AccessTokenAuthorizer(self._credentials["token"]))
         else:
-            # Local path: KafkaProducer handles auth via Globus tokens on disk.
-            from diaspora_auth import ensure_topic
-            from diaspora_event_sdk.sdk.kafka_client import KafkaProducer
+            # Local path: use the Globus tokens on disk.
+            from diaspora_auth import ensure_topic, get_client
 
-            self.kafka_topic = ensure_topic(self.kafka_topic)  # also serves as an auth pre-check
+            client = get_client()  # also serves as an auth pre-check
+            self.kafka_topic = ensure_topic(self.kafka_topic, client=client)
 
-            local_kwargs: dict[str, Any] = {"max_block_ms": self.max_block_ms}
-            if ssl_cafile:
-                local_kwargs["ssl_cafile"] = ssl_cafile
-            producer = KafkaProducer(self.kafka_topic, **local_kwargs)
+        producer_kwargs: dict[str, Any] = {"max_block_ms": self.max_block_ms}
+        ssl_cafile = get_ssl_cafile()
+        if ssl_cafile:
+            producer_kwargs["ssl_cafile"] = ssl_cafile
+        producer = KafkaProducer(client=client, **producer_kwargs)
 
         handler = DiasporaHandler(producer, self.kafka_topic, self.send_timeout)
         handler.setLevel(self.level)
